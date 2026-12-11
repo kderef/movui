@@ -1,4 +1,5 @@
 // MovUI: moves everything inside a source folder into a destination folder.
+mod config;
 mod icons;
 mod logger;
 mod mover;
@@ -9,6 +10,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use config::Config;
 use gpui::{
     App, Bounds, Context, Div, Entity, PathPromptOptions, QuitMode, Stateful, TitlebarOptions,
     Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
@@ -30,16 +32,19 @@ enum Panel {
     None,
     Errors,
     Logs,
+    Config,
 }
 
 struct MovUi {
-    src: Option<PathBuf>,
-    dst: Option<PathBuf>,
+    /// Source, destination and repeat interval; saved to the config file on change.
+    config: Config,
     job: Option<Arc<Job>>,
     running: bool,
     /// When the current job started, and how long it took once finished.
     started: Option<Instant>,
     took: Option<Duration>,
+    /// When "repeat after completion" will start the next run.
+    next_run: Option<Instant>,
     /// Everything that went wrong: (what, error). Shown in the Errors panel.
     errors: Vec<(String, String)>,
     panel: Panel,
@@ -52,8 +57,8 @@ impl MovUi {
         let (tx, rx) = mpsc::channel();
         let tray = tray::spawn(tx);
 
-        // Every 100 ms: handle tray clicks, and while a job runs refresh the
-        // progress and the elapsed/remaining timer.
+        // Every 100 ms: handle tray clicks, refresh progress and timers while a
+        // job runs, and start the next run when the repeat countdown ends.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -69,6 +74,12 @@ impl MovUi {
                     if this.running {
                         this.poll_job();
                         cx.notify();
+                    } else if let Some(at) = this.next_run {
+                        if Instant::now() >= at {
+                            log::info!("Repeat: starting the next run");
+                            this.start(cx);
+                        }
+                        cx.notify(); // keep the countdown ticking
                     }
                 });
                 if alive.is_err() {
@@ -78,24 +89,78 @@ impl MovUi {
         })
         .detach();
 
-        Self {
-            src: None,
-            dst: None,
+        let mut this = Self {
+            config: Config::default(),
             job: None,
             running: false,
             started: None,
             took: None,
+            next_run: None,
             errors: Vec::new(),
             panel: Panel::None,
             tray,
             in_tray: false,
+        };
+        match Config::load() {
+            Ok(config) => {
+                log::info!("Loaded config from {}", config::path().display());
+                this.config = config;
+            }
+            Err(e) => this.error(format!("Loading {}", config::path().display()), e),
+        }
+        this
+    }
+
+    fn save_config(&mut self) {
+        match self.config.save() {
+            Ok(()) => log::info!("Saved config to {}", config::path().display()),
+            Err(e) => self.error(format!("Saving {}", config::path().display()), e),
+        }
+    }
+
+    fn toggle_panel(&mut self, panel: Panel) {
+        self.panel = if self.panel == panel {
+            Panel::None
+        } else {
+            panel
+        };
+    }
+
+    /// Cycles "repeat after completion" through Off, 1, 5, 15, 30 and 60 minutes.
+    fn cycle_repeat(&mut self) {
+        let choices = config::REPEAT_CHOICES;
+        let i = choices
+            .iter()
+            .position(|&m| m == self.config.repeat_minutes)
+            .unwrap_or(0);
+        self.config.repeat_minutes = choices[(i + 1) % choices.len()];
+        log::info!("Repeat set to {} min (0 = off)", self.config.repeat_minutes);
+        self.save_config();
+        // If we're waiting for the next run, restart the countdown with the new interval.
+        if self.next_run.is_some() || (!self.running && self.job.is_some()) {
+            self.schedule_next_run();
+        }
+    }
+
+    fn schedule_next_run(&mut self) {
+        let minutes = self.config.repeat_minutes;
+        self.next_run = (minutes > 0).then(|| Instant::now() + Duration::from_secs(minutes * 60));
+        if minutes > 0 {
+            log::info!("Next run in {minutes} min");
         }
     }
 
     fn error(&mut self, what: impl Into<String>, err: impl ToString) {
         let (what, err) = (what.into(), err.to_string());
         log::error!("{what}: {err}");
-        self.errors.push((what, err));
+        self.add_error(what, err);
+    }
+
+    /// Adds to the Errors list, skipping exact repeats (e.g. the same conflict on every repeat run).
+    fn add_error(&mut self, what: String, err: String) {
+        if !self.errors.contains(&(what.clone(), err.clone())) {
+            self.errors.push((what, err));
+        }
     }
 
     fn pick_folder(&mut self, is_src: bool, cx: &mut Context<Self>) {
@@ -116,7 +181,13 @@ impl MovUi {
                             if is_src { "Source" } else { "Destination" },
                             path.display()
                         );
-                        *(if is_src { &mut this.src } else { &mut this.dst }) = Some(path);
+                        let config = &mut this.config;
+                        *(if is_src {
+                            &mut config.source
+                        } else {
+                            &mut config.destination
+                        }) = Some(path);
+                        this.save_config();
                     }
                     Ok(Err(e)) => this.error("Opening the folder picker", e),
                     _ => {} // cancelled
@@ -128,7 +199,8 @@ impl MovUi {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        let (Some(src), Some(dst)) = (&self.src, &self.dst) else {
+        self.next_run = None;
+        let (Some(src), Some(dst)) = (&self.config.source, &self.config.destination) else {
             return;
         };
         if dst.starts_with(src) {
@@ -174,8 +246,7 @@ impl MovUi {
             let items = job.items.lock().unwrap();
             for item in items.iter() {
                 if let Status::Failed(e) = &item.status {
-                    self.errors
-                        .push((item.path.display().to_string(), e.clone()));
+                    self.add_error(item.path.display().to_string(), e.clone());
                 }
             }
             let failed = items
@@ -183,6 +254,11 @@ impl MovUi {
                 .filter(|i| matches!(i.status, Status::Failed(_)))
                 .count();
             log::info!("Finished: {} items, {failed} failed", items.len());
+            drop(items);
+            // Repeat after completion, unless the user pressed STOP.
+            if !job.cancel.load(SeqCst) {
+                self.schedule_next_run();
+            }
         }
     }
 
@@ -223,6 +299,18 @@ fn button(id: &'static str, icon_name: &'static str, label: impl Into<String>) -
         .cursor_pointer()
         .child(icon(icon_name, TEXT))
         .child(label.into())
+}
+
+/// A small square button with just an icon, e.g. "open this folder".
+fn icon_button(id: &'static str, icon_name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .p_1p5()
+        .rounded_md()
+        .bg(rgb(BUTTON))
+        .hover(|s| s.opacity(0.85))
+        .cursor_pointer()
+        .child(icon(icon_name, TEXT))
 }
 
 /// 4.2 s -> "4.2s", 75 s -> "1:15", 3725 s -> "1:02:05"
@@ -266,13 +354,15 @@ impl Render for MovUi {
                         .child(icon("folder-input", BLUE))
                         .child("MovUI"),
                 )
+                .child(button("config", "settings", "Config").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_panel(Panel::Config);
+                        cx.notify();
+                    },
+                )))
                 .child(button("logs", "scroll-text", "Logs").on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.panel = if this.panel == Panel::Logs {
-                            Panel::None
-                        } else {
-                            Panel::Logs
-                        };
+                        this.toggle_panel(Panel::Logs);
                         cx.notify();
                     },
                 )))
@@ -305,11 +395,7 @@ impl Render for MovUi {
                     )
                     .when(n_err > 0, |b| b.bg(rgb(RED)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.panel = if this.panel == Panel::Errors {
-                            Panel::None
-                        } else {
-                            Panel::Errors
-                        };
+                        this.toggle_panel(Panel::Errors);
                         cx.notify();
                     })),
                 );
@@ -320,13 +406,19 @@ impl Render for MovUi {
             Some(p) => format!("{prefix}: {}", p.display()),
         };
         let locked = self.running;
+        let (src, dst) = (self.config.source.clone(), self.config.destination.clone());
+        let open_button = |id, path: Option<PathBuf>| {
+            path.map(|path| {
+                icon_button(id, "folder-open").on_click(move |_, _, cx| cx.open_with_system(&path))
+            })
+        };
         let paths = div()
             .flex()
             .justify_center()
             .items_center()
             .gap_2()
             .child(
-                button("src", "folder", label(&self.src, "Choose Source", "Source"))
+                button("src", "folder", label(&src, "Choose Source", "Source"))
                     .when(locked, |b| b.opacity(0.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !locked {
@@ -334,12 +426,13 @@ impl Render for MovUi {
                         }
                     })),
             )
+            .children(open_button("open-src", src.clone()))
             .child(icon("arrow-right", MUTED))
             .child(
                 button(
                     "dst",
                     "folder-input",
-                    label(&self.dst, "Choose Destination", "Destination"),
+                    label(&dst, "Choose Destination", "Destination"),
                 )
                 .when(locked, |b| b.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -347,8 +440,9 @@ impl Render for MovUi {
                         this.pick_folder(false, cx)
                     }
                 })),
-            );
-        let action = match (&self.src, &self.dst) {
+            )
+            .children(open_button("open-dst", dst.clone()));
+        let action = match (&src, &dst) {
             _ if self.running => Some(
                 button("stop", "square", "STOP").on_click(cx.listener(|this, _, _, _| this.stop())),
             ),
@@ -359,6 +453,28 @@ impl Render for MovUi {
             ),
             _ => None,
         };
+
+        // "Repeat after completion" setting, with a countdown while waiting.
+        let repeat_label = match (self.config.repeat_minutes, self.next_run) {
+            (0, _) => "Repeat: off".to_string(),
+            (m, Some(at)) => {
+                let left = at.saturating_duration_since(Instant::now()).as_secs();
+                format!(
+                    "Repeat every {m} min · next in {}:{:02}",
+                    left / 60,
+                    left % 60
+                )
+            }
+            (m, None) => format!("Repeat every {m} min"),
+        };
+        let repeat = button("repeat", "refresh-cw", repeat_label)
+            .when(self.config.repeat_minutes == 0, |b| {
+                b.text_color(rgb(MUTED))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cycle_repeat();
+                cx.notify();
+            }));
 
         // Overall progress + one row per item.
         let progress = self.job.as_ref().map(|job| {
@@ -460,20 +576,73 @@ impl Render for MovUi {
                 )
         });
 
-        // Errors / Logs panel, floating under the header.
-        let panel_lines: Option<(&str, &str, Vec<String>)> = match self.panel {
+        // Errors / Logs / Config panel, floating under the header.
+        let lines_list = |lines: Vec<String>| {
+            div()
+                .id("panel-lines")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .text_xs()
+                .when(lines.is_empty(), |d| {
+                    d.text_color(rgb(MUTED)).child("Nothing here.")
+                })
+                .children(lines.into_iter().map(|l| div().child(l)))
+                .into_any_element()
+        };
+        let config_info = || {
+            let path = config::path();
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(path.display().to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("open-config", "file-text", "Open config file").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if !config::path().exists() {
+                                        this.save_config(); // create it so there is something to open
+                                    }
+                                    cx.open_with_system(&config::path());
+                                }),
+                            ),
+                        )
+                        .child(
+                            button("open-config-dir", "folder-open", "Open folder").on_click(
+                                move |_, _, cx| {
+                                    if let Some(dir) = path.parent() {
+                                        cx.open_with_system(dir)
+                                    }
+                                },
+                            ),
+                        ),
+                )
+                .into_any_element()
+        };
+        let panel_content = match self.panel {
             Panel::None => None,
+            Panel::Config => Some(("settings", "Config file", config_info())),
             Panel::Errors => Some((
                 "triangle-alert",
                 "Failed tasks",
-                self.errors
-                    .iter()
-                    .map(|(what, e)| format!("{what} — {e}"))
-                    .collect(),
+                lines_list(
+                    self.errors
+                        .iter()
+                        .map(|(what, e)| format!("{what} — {e}"))
+                        .collect(),
+                ),
             )),
-            Panel::Logs => Some(("scroll-text", "Logs", logger::lines())),
+            Panel::Logs => Some(("scroll-text", "Logs", lines_list(logger::lines()))),
         };
-        let panel = panel_lines.map(|(title_icon, title, lines)| {
+        let panel = panel_content.map(|(title_icon, title, body)| {
             div()
                 .absolute()
                 .top(px(52.))
@@ -503,17 +672,7 @@ impl Render for MovUi {
                             )))
                         }),
                 )
-                .child(
-                    div()
-                        .id("panel-lines")
-                        .max_h(px(260.))
-                        .overflow_y_scroll()
-                        .text_xs()
-                        .when(lines.is_empty(), |d| {
-                            d.text_color(rgb(MUTED)).child("Nothing here.")
-                        })
-                        .children(lines.into_iter().map(|l| div().child(l))),
-                )
+                .child(body)
         });
 
         div()
@@ -528,7 +687,14 @@ impl Render for MovUi {
             .text_sm()
             .child(header)
             .child(paths)
-            .child(div().flex().justify_center().children(action))
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap_2()
+                    .children(action)
+                    .child(repeat),
+            )
             .children(progress)
             .children(panel)
     }
