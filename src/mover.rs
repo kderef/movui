@@ -17,6 +17,7 @@ pub enum Status {
 
 pub struct Item {
     pub path: PathBuf,
+    pub is_dir: bool,
     pub bytes: u64,
     pub done: u64,
     pub status: Status,
@@ -36,8 +37,10 @@ impl Job {
         for entry in fs::read_dir(src)? {
             let path = entry?.path();
             let bytes = size_of(&path);
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
             items.push(Item {
                 path,
+                is_dir,
                 bytes,
                 done: 0,
                 status: Status::Queued,

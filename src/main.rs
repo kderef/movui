@@ -1,4 +1,5 @@
 // MovUI: moves everything inside a source folder into a destination folder.
+mod icons;
 mod logger;
 mod mover;
 mod tray;
@@ -6,12 +7,13 @@ mod tray;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, Div, Entity, PathPromptOptions, QuitMode, Stateful, TitlebarOptions,
     Window, WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
 };
+use icons::icon;
 use mover::{Job, Status};
 use tray::TrayCmd;
 
@@ -21,6 +23,7 @@ const BLUE: u32 = 0x5b8def;
 const GREEN: u32 = 0x4cc38a;
 const RED: u32 = 0xe5484d;
 const MUTED: u32 = 0x8b91a0;
+const TEXT: u32 = 0xe6e8ee;
 
 #[derive(PartialEq)]
 enum Panel {
@@ -34,6 +37,9 @@ struct MovUi {
     dst: Option<PathBuf>,
     job: Option<Arc<Job>>,
     running: bool,
+    /// When the current job started, and how long it took once finished.
+    started: Option<Instant>,
+    took: Option<Duration>,
     /// Everything that went wrong: (what, error). Shown in the Errors panel.
     errors: Vec<(String, String)>,
     panel: Panel,
@@ -46,7 +52,8 @@ impl MovUi {
         let (tx, rx) = mpsc::channel();
         let tray = tray::spawn(tx);
 
-        // Every 100 ms: handle tray clicks and refresh progress while a job runs.
+        // Every 100 ms: handle tray clicks, and while a job runs refresh the
+        // progress and the elapsed/remaining timer.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -76,6 +83,8 @@ impl MovUi {
             dst: None,
             job: None,
             running: false,
+            started: None,
+            took: None,
             errors: Vec::new(),
             panel: Panel::None,
             tray,
@@ -130,6 +139,8 @@ impl MovUi {
                 log::info!("Started moving {} -> {}", src.display(), dst.display());
                 self.job = Some(job);
                 self.running = true;
+                self.started = Some(Instant::now());
+                self.took = None;
             }
             Err(e) => self.error(format!("Reading {}", src.display()), e),
         }
@@ -159,6 +170,7 @@ impl MovUi {
         }
         if finished {
             self.running = false;
+            self.took = self.started.map(|t| t.elapsed());
             let items = job.items.lock().unwrap();
             for item in items.iter() {
                 if let Status::Failed(e) = &item.status {
@@ -174,6 +186,21 @@ impl MovUi {
         }
     }
 
+    /// "Elapsed 0:42 · ~1:10 left" while running, "Took 1:52" once finished.
+    fn timer_text(&self, done: u64, total: u64) -> String {
+        if let Some(took) = self.took {
+            return format!("Took {}", fmt_duration(took));
+        }
+        let elapsed = self.started.map_or(Duration::ZERO, |t| t.elapsed());
+        let mut text = format!("Elapsed {}", fmt_duration(elapsed));
+        // Estimate from the average speed so far.
+        if done > 0 && done < total {
+            let left = elapsed.mul_f64((total - done) as f64 / done as f64);
+            text += &format!(" · ~{} left", fmt_duration(left));
+        }
+        text
+    }
+
     fn show_window(&mut self, cx: &mut Context<Self>) {
         if self.in_tray {
             self.in_tray = false;
@@ -182,16 +209,32 @@ impl MovUi {
     }
 }
 
-fn button(id: &'static str, label: impl Into<String>) -> Stateful<Div> {
+fn button(id: &'static str, icon_name: &'static str, label: impl Into<String>) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
         .px_3()
         .py_1()
         .rounded_md()
         .bg(rgb(BUTTON))
         .hover(|s| s.opacity(0.85))
         .cursor_pointer()
+        .child(icon(icon_name, TEXT))
         .child(label.into())
+}
+
+/// 4.2 s -> "4.2s", 75 s -> "1:15", 3725 s -> "1:02:05"
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{:.1}s", d.as_secs_f32())
+    } else if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 fn bar(p: f32, color: u32) -> Div {
@@ -208,53 +251,68 @@ impl Render for MovUi {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Header: Logs, Open log file, To tray, Errors (top-right).
         let n_err = self.errors.len();
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().flex_1().text_base().child("MovUI"))
-            .child(
-                button("logs", "Logs").on_click(cx.listener(|this, _, _, cx| {
-                    this.panel = if this.panel == Panel::Logs {
-                        Panel::None
-                    } else {
-                        Panel::Logs
-                    };
-                    cx.notify();
-                })),
-            )
-            .child(
-                button("open-log", "Open log file")
-                    .on_click(|_, _, cx| cx.open_with_system(&logger::log_path())),
-            )
-            .when(self.tray.is_some(), |d| {
-                d.child(
-                    button("to-tray", "To tray").on_click(cx.listener(|this, _, window, _| {
-                        log::info!("Minimized to tray");
-                        this.in_tray = true;
-                        window.remove_window();
-                    })),
+        let header =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_base()
+                        .child(icon("folder-input", BLUE))
+                        .child("MovUI"),
                 )
-            })
-            .child(
-                button(
-                    "errors",
-                    if n_err == 0 {
-                        "No errors".into()
-                    } else {
-                        format!("⚠ {n_err} errors")
+                .child(button("logs", "scroll-text", "Logs").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.panel = if this.panel == Panel::Logs {
+                            Panel::None
+                        } else {
+                            Panel::Logs
+                        };
+                        cx.notify();
                     },
+                )))
+                .child(
+                    button("open-log", "file-text", "Open log file")
+                        .on_click(|_, _, cx| cx.open_with_system(&logger::log_path())),
                 )
-                .when(n_err > 0, |b| b.bg(rgb(RED)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.panel = if this.panel == Panel::Errors {
-                        Panel::None
-                    } else {
-                        Panel::Errors
-                    };
-                    cx.notify();
-                })),
-            );
+                .when(self.tray.is_some(), |d| {
+                    d.child(button("to-tray", "arrow-down-to-line", "To tray").on_click(
+                        cx.listener(|this, _, window, _| {
+                            log::info!("Minimized to tray");
+                            this.in_tray = true;
+                            window.remove_window();
+                        }),
+                    ))
+                })
+                .child(
+                    button(
+                        "errors",
+                        if n_err == 0 {
+                            "circle-check"
+                        } else {
+                            "triangle-alert"
+                        },
+                        if n_err == 0 {
+                            "No errors".into()
+                        } else {
+                            format!("{n_err} error{}", if n_err == 1 { "" } else { "s" })
+                        },
+                    )
+                    .when(n_err > 0, |b| b.bg(rgb(RED)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.panel = if this.panel == Panel::Errors {
+                            Panel::None
+                        } else {
+                            Panel::Errors
+                        };
+                        cx.notify();
+                    })),
+                );
 
         // Source -> Destination (folder pickers), then START / STOP.
         let label = |p: &Option<PathBuf>, empty: &str, prefix: &str| match p {
@@ -268,7 +326,7 @@ impl Render for MovUi {
             .items_center()
             .gap_2()
             .child(
-                button("src", label(&self.src, "Choose Source", "Source"))
+                button("src", "folder", label(&self.src, "Choose Source", "Source"))
                     .when(locked, |b| b.opacity(0.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !locked {
@@ -276,22 +334,26 @@ impl Render for MovUi {
                         }
                     })),
             )
-            .child("→")
+            .child(icon("arrow-right", MUTED))
             .child(
-                button("dst", label(&self.dst, "Choose Destination", "Destination"))
-                    .when(locked, |b| b.opacity(0.5))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !locked {
-                            this.pick_folder(false, cx)
-                        }
-                    })),
+                button(
+                    "dst",
+                    "folder-input",
+                    label(&self.dst, "Choose Destination", "Destination"),
+                )
+                .when(locked, |b| b.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !locked {
+                        this.pick_folder(false, cx)
+                    }
+                })),
             );
         let action = match (&self.src, &self.dst) {
-            _ if self.running => {
-                Some(button("stop", "STOP").on_click(cx.listener(|this, _, _, _| this.stop())))
-            }
+            _ if self.running => Some(
+                button("stop", "square", "STOP").on_click(cx.listener(|this, _, _, _| this.stop())),
+            ),
             (Some(_), Some(_)) => Some(
-                button("start", "START")
+                button("start", "play", "START")
                     .bg(rgb(BLUE))
                     .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
             ),
@@ -317,12 +379,12 @@ impl Render for MovUi {
                 } else {
                     item.done as f32 / item.bytes as f32
                 };
-                let (text, color) = match &item.status {
-                    Status::Queued => ("queued".to_string(), BLUE),
-                    Status::Moving => (format!("{:.0}%", p * 100.0), BLUE),
-                    Status::Done => ("done".to_string(), GREEN),
-                    Status::Failed(_) => ("failed".to_string(), RED),
-                    Status::Cancelled => ("cancelled".to_string(), MUTED),
+                let (status_icon, text, color) = match &item.status {
+                    Status::Queued => ("clock", "queued".to_string(), MUTED),
+                    Status::Moving => ("loader", format!("{:.0}%", p * 100.0), BLUE),
+                    Status::Done => ("circle-check", "done".to_string(), GREEN),
+                    Status::Failed(_) => ("circle-x", "failed".to_string(), RED),
+                    Status::Cancelled => ("ban", "cancelled".to_string(), MUTED),
                 };
                 let p = if matches!(item.status, Status::Done | Status::Failed(_)) {
                     1.0
@@ -339,9 +401,20 @@ impl Render for MovUi {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w_56().overflow_hidden().child(name))
+                    .child(icon(if item.is_dir { "folder" } else { "file" }, MUTED))
+                    .child(div().w_48().overflow_hidden().child(name))
                     .child(bar(p, color))
-                    .child(div().w_20().text_right().text_color(rgb(color)).child(text))
+                    .child(
+                        div()
+                            .w_24()
+                            .flex()
+                            .justify_end()
+                            .items_center()
+                            .gap_1()
+                            .text_color(rgb(color))
+                            .child(icon(status_icon, color))
+                            .child(text),
+                    )
             });
             div()
                 .flex_1()
@@ -349,13 +422,26 @@ impl Render for MovUi {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(format!(
-                    "Overall: {:.0}% · {} / {} MB · {finished} / {} items",
-                    overall * 100.0,
-                    done / 1_000_000,
-                    total / 1_000_000,
-                    items.len()
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(format!(
+                            "Overall: {:.0}% · {} / {} MB · {finished} / {} items",
+                            overall * 100.0,
+                            done / 1_000_000,
+                            total / 1_000_000,
+                            items.len()
+                        ))
+                        .child(div().flex_1())
+                        .child(icon("timer", MUTED))
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(self.timer_text(done, total)),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -375,18 +461,19 @@ impl Render for MovUi {
         });
 
         // Errors / Logs panel, floating under the header.
-        let panel_lines: Option<(&str, Vec<String>)> = match self.panel {
+        let panel_lines: Option<(&str, &str, Vec<String>)> = match self.panel {
             Panel::None => None,
             Panel::Errors => Some((
+                "triangle-alert",
                 "Failed tasks",
                 self.errors
                     .iter()
                     .map(|(what, e)| format!("{what} — {e}"))
                     .collect(),
             )),
-            Panel::Logs => Some(("Logs", logger::lines())),
+            Panel::Logs => Some(("scroll-text", "Logs", logger::lines())),
         };
-        let panel = panel_lines.map(|(title, lines)| {
+        let panel = panel_lines.map(|(title_icon, title, lines)| {
             div()
                 .absolute()
                 .top(px(52.))
@@ -400,17 +487,22 @@ impl Render for MovUi {
                 .bg(rgb(PANEL))
                 .border_1()
                 .border_color(rgb(BUTTON))
-                .child(div().flex().justify_between().child(title).when(
-                    self.panel == Panel::Errors && n_err > 0,
-                    |d| {
-                        d.child(
-                            button("clear", "Clear").on_click(cx.listener(|this, _, _, cx| {
-                                this.errors.clear();
-                                cx.notify();
-                            })),
-                        )
-                    },
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(title_icon, TEXT))
+                        .child(div().flex_1().child(title))
+                        .when(self.panel == Panel::Errors && n_err > 0, |d| {
+                            d.child(button("clear", "trash", "Clear").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.errors.clear();
+                                    cx.notify();
+                                },
+                            )))
+                        }),
+                )
                 .child(
                     div()
                         .id("panel-lines")
@@ -432,7 +524,7 @@ impl Render for MovUi {
             .gap_3()
             .p_4()
             .bg(rgb(0x16181d))
-            .text_color(rgb(0xe6e8ee))
+            .text_color(rgb(TEXT))
             .text_sm()
             .child(header)
             .child(paths)
@@ -463,21 +555,23 @@ fn main() {
     logger::init();
     log::info!("MovUI started, logging to {}", logger::log_path().display());
 
-    gpui_platform::application().run(|cx: &mut App| {
-        // Closing the window quits, unless it was closed by "To tray".
-        cx.set_quit_mode(QuitMode::Explicit);
-        let view = cx.new(MovUi::new);
-        let v = view.clone();
-        cx.on_window_closed(move |cx, _| {
-            if !v.read(cx).in_tray {
-                if let Some(job) = &v.read(cx).job {
-                    job.cancel.store(true, SeqCst);
+    gpui_platform::application()
+        .with_assets(icons::Assets)
+        .run(|cx: &mut App| {
+            // Closing the window quits, unless it was closed by "To tray".
+            cx.set_quit_mode(QuitMode::Explicit);
+            let view = cx.new(MovUi::new);
+            let v = view.clone();
+            cx.on_window_closed(move |cx, _| {
+                if !v.read(cx).in_tray {
+                    if let Some(job) = &v.read(cx).job {
+                        job.cancel.store(true, SeqCst);
+                    }
+                    log::info!("Quit");
+                    cx.quit();
                 }
-                log::info!("Quit");
-                cx.quit();
-            }
-        })
-        .detach();
-        open_window(view, cx);
-    });
+            })
+            .detach();
+            open_window(view, cx);
+        });
 }
