@@ -7,6 +7,9 @@ edition = "2024"
 gpui = "0.3.0"
 # X11 only: GNOME draws the title bar for X11 windows, but not for Wayland ones.
 gpui_platform = { version = "0.3.0", features = ["x11"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+log = "0.4"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 
 # Size-optimized release profile (same as github.com/kderef/ktools)
 [profile.release]
